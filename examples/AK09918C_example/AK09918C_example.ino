@@ -37,16 +37,21 @@ void setup() {
   Serial.println("Starting AK09918C example...");
   delay(500);
 
-  if (!mag.begin()) {
+  // Samostatná (standalone) inicializace I2C sběrnice
+  if (!mag.beginI2C()) {
     Serial.println("Error: AK09918C not found!");
     while (1);
   }
 
-  mag.setODR(100);  // Output data rate: 10 / 20 / 50 / 100 Hz
+  // Nastavení rychlosti čtení na 100 Hz pomocí nového enumu
+  // Další možnosti: ODR_10HZ, ODR_20HZ, ODR_50HZ
+  mag.setODR(ODR_100HZ);
+  
   Serial.println("AK09918C initialized.");
 }
 
 void loop() {
+  // readData() má v sobě early-exit, takže neblokuje sběrnici zbytečně
   if (mag.readData()) {
     // --- Remove hard-iron offset ---
     float x = mag.x - magOffset[0];
@@ -87,5 +92,6 @@ void loop() {
     }
   }
 
-  delay(100);
+  // Zkráceno na 10 ms, abychom stíhali číst 100x za vteřinu
+  delay(10);
 }

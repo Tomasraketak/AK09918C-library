@@ -34,14 +34,14 @@ void setup() {
   Serial.println("Start");
   delay(1000);
 
-  // Initialize the magnetometer
-  if (!mag.begin()) {
+  // Bezpečná inicializace modulu
+  if (!mag.beginI2C()) {
     Serial.println("AK09918C not found!");
     while (1);
   }
 
   // Set Output Data Rate (ODR) to 100 Hz
-  mag.setODR(100);
+  mag.setODR(ODR_100HZ);
   Serial.println("AK09918C initialized!");
 }
 
@@ -63,6 +63,6 @@ void loop() {
     Serial.println(mag.z / 1000.0, 4);
   }
 
-  // Run at ~100 Hz
-  delay(100);
+  // Zpoždění 10 ms (odpovídá 100 Hz updatům)
+  delay(10);
 }

@@ -1,109 +1,163 @@
 #include "AK09918C.h"
 
-AK09918C::AK09918C(TwoWire &w) {
-    _wire = &w;
+AK09918C::AK09918C() {
+  _wire = &Wire;
+  _currentMode = ODR_100HZ;
 }
 
-bool AK09918C::begin() {
+// Standalone initialization matching Voltino conventions
+bool AK09918C::beginI2C(uint32_t freq, int8_t sdaPin, int8_t sclPin, AK09918_ODR odr) {
+  _wire = &Wire;
+  _currentMode = odr;
+
+  // Handle custom I2C pins primarily for ESP32 and ESP8266 architectures
+#if defined(ESP32) || defined(ESP8266)
+  if (sdaPin >= 0 && sclPin >= 0) {
+    _wire->begin(sdaPin, sclPin);
+  } else {
     _wire->begin();
-    delay(100);
+  }
+#else
+  // Standard Arduino platforms (AVR, etc.) do not accept pins in Wire.begin()
+  _wire->begin();
+  (void)sdaPin; // Suppress unused variable warnings
+  (void)sclPin;
+#endif
 
-    // Soft reset
-    writeRegister(REG_CNTL3, 0x01);
-    delay(100);
-
-    // Read device ID (WIA2)
-    uint8_t id = readRegister(REG_WIA2);
-
-    // Accept both known IDs (0x09 = AK09918, 0x0C = AK09918C)
-    if (id == 0x09 || id == 0x0C) {
-        Serial.print("AK09918C detected, ID=0x");
-        Serial.println(id, HEX);
-    } else {
-        Serial.print("Unexpected ID: 0x");
-        Serial.println(id, HEX);
-        return false;
-    }
-
-    // Default ODR = 100 Hz
-    setODR(100);
-    return true;
+  _wire->setClock(freq);
+  
+  // Call the core initialization sequence
+  return begin(odr, *_wire);
 }
 
-void AK09918C::setODR(uint8_t odr) {
-    uint8_t mode = 0x00;
+// Core initialization (does not force bus start - safe for TriSense master class)
+bool AK09918C::begin(AK09918_ODR odr, TwoWire &wire) {
+  _wire = &wire;
+  _currentMode = odr;
 
-    // Enter power-down first (required by datasheet)
-    writeRegister(REG_CNTL2, 0x00);
-    delayMicroseconds(200);
+  delay(10);
+  
+  // Check Device ID
+  uint8_t wia1 = readRegister(AK09918_REG_WIA1);
+  uint8_t wia2 = readRegister(AK09918_REG_WIA2);
+  
+  if (wia1 != AK09918_WIA1_VAL || wia2 != AK09918_WIA2_VAL) {
+    return false; // Connection failed or wrong sensor attached
+  }
 
-    switch (odr) {
-        case 10:  mode = 0x02; break;  // Continuous 10Hz
-        case 20:  mode = 0x04; break;  // Continuous 20Hz
-        case 50:  mode = 0x06; break;  // Continuous 50Hz
-        case 100: mode = 0x08; break;  // Continuous 100Hz
-        default:  mode = 0x08; break;  // Default to 100Hz
-    }
-
-    writeRegister(REG_CNTL2, mode);
-    delay(10);
+  softReset();
+  
+  // Set Output Data Rate mode
+  setODR(odr);
+  
+  return true;
 }
 
-bool AK09918C::dataReady() {
-    uint8_t st1 = readRegister(REG_ST1);
-    return (st1 & 0x01);
+void AK09918C::softReset() {
+  writeRegister(AK09918_REG_CNTL3, 0x01); // Reset trigger
+  delay(2); // Wait for the reset sequence to complete
 }
 
+void AK09918C::setODR(AK09918_ODR odr) {
+  // The sensor must be placed into Power-down mode before changing the operation mode
+  writeRegister(AK09918_REG_CNTL2, MODE_POWER_DOWN);
+  delay(1);
+  writeRegister(AK09918_REG_CNTL2, odr);
+  _currentMode = odr;
+  delay(1);
+}
+
+void AK09918C::setMode(AK09918_Mode mode) {
+  // Used for switching to system modes like Single Measurement or Power-Down
+  writeRegister(AK09918_REG_CNTL2, MODE_POWER_DOWN);
+  delay(1);
+  writeRegister(AK09918_REG_CNTL2, mode);
+  _currentMode = mode;
+  delay(1);
+}
+
+// Highly optimized early-exit read implementation
 bool AK09918C::readData() {
-    if (!dataReady()) return false;
+  // Step 1: Read only ST1 (Status 1) to check if data is ready.
+  // This avoids hammering the I2C bus with 9-byte requests during high-frequency sensor fusion loops.
+  _wire->beginTransmission(AK09918_I2C_ADDR);
+  _wire->write(AK09918_REG_ST1);
+  if (_wire->endTransmission(false) != 0) {
+    return false; // Bus communication error
+  }
 
-    _wire->beginTransmission(AK09918C_ADDR);
-    _wire->write(REG_HXL);
-    _wire->endTransmission(false);
-    _wire->requestFrom(AK09918C_ADDR, (uint8_t)6);
+  // Use explicit casts to avoid ambiguous overloading on some Arduino cores
+  if (_wire->requestFrom((uint8_t)AK09918_I2C_ADDR, (uint8_t)1) != 1) {
+    return false; // Failed to retrieve status byte
+  }
 
-    if (_wire->available() < 6) return false;
+  uint8_t st1 = _wire->read();
 
-    int16_t rawX = _wire->read() | (_wire->read() << 8);
-    int16_t rawY = _wire->read() | (_wire->read() << 8);
-    int16_t rawZ = _wire->read() | (_wire->read() << 8);
+  // Check DRDY (Data Ready) bit 0
+  if ((st1 & 0x01) == 0) {
+    return false; // Early exit, saves significant I2C bandwidth
+  }
 
-    x = rawX * AK09918C_SENS;
-    y = rawY * AK09918C_SENS;
-    z = rawZ * AK09918C_SENS;
+  // Step 2: Data is ready, perform 8-byte burst read (HXL to ST2)
+  _wire->beginTransmission(AK09918_I2C_ADDR);
+  _wire->write(AK09918_REG_HXL);
+  if (_wire->endTransmission(false) != 0) {
+    return false; 
+  }
 
-    // Read ST2 to release data hold
-    uint8_t st2 = readRegister(REG_ST2);
+  if (_wire->requestFrom((uint8_t)AK09918_I2C_ADDR, (uint8_t)8) != 8) {
+    return false; 
+  }
 
-    // Optional: detect magnetic overflow
-    if (st2 & 0x08) {
-        Serial.println("Warning: Magnetic sensor overflow!");
-    }
+  uint8_t buffer[8];
+  for (int i = 0; i < 8; i++) {
+    buffer[i] = _wire->read();
+  }
 
-    return true;
+  // Parse Raw Measurement Data (Little Endian format)
+  int16_t rx = (int16_t)((buffer[1] << 8) | buffer[0]);
+  int16_t ry = (int16_t)((buffer[3] << 8) | buffer[2]);
+  int16_t rz = (int16_t)((buffer[5] << 8) | buffer[4]);
+
+  // Index 7 is ST2. Must be read to unlock the data registers for the next cycle.
+  uint8_t st2 = buffer[7];
+  
+  // Check HOFL (Magnetic Sensor Overflow) bit 3
+  if (st2 & 0x08) {
+    overflow = true;
+    return false; // Discard invalid values during magnetic saturation to protect fusion integrity
+  } else {
+    overflow = false;
+  }
+
+  // Store valid raw integers
+  x_raw = rx;
+  y_raw = ry;
+  z_raw = rz;
+
+  // Convert raw values to microTeslas (uT) using pre-calculated scale factor
+  x = (float)rx * MAG_SCALE;
+  y = (float)ry * MAG_SCALE;
+  z = (float)rz * MAG_SCALE;
+
+  return true;
 }
 
-float AK09918C::getHeading() {
-    float heading = atan2(y, x) * 180.0f / PI;
-    if (heading < 0) heading += 360.0f;
-    return heading;
-}
-
-// ======================
-//   I2C low-level
-// ======================
 void AK09918C::writeRegister(uint8_t reg, uint8_t val) {
-    _wire->beginTransmission(AK09918C_ADDR);
-    _wire->write(reg);
-    _wire->write(val);
-    _wire->endTransmission();
+  _wire->beginTransmission(AK09918_I2C_ADDR);
+  _wire->write(reg);
+  _wire->write(val);
+  _wire->endTransmission();
 }
 
 uint8_t AK09918C::readRegister(uint8_t reg) {
-    _wire->beginTransmission(AK09918C_ADDR);
-    _wire->write(reg);
-    _wire->endTransmission(false);
-    _wire->requestFrom(AK09918C_ADDR, (uint8_t)1);
-    if (_wire->available()) return _wire->read();
-    return 0;
+  _wire->beginTransmission(AK09918_I2C_ADDR);
+  _wire->write(reg);
+  _wire->endTransmission(false);
+  
+  _wire->requestFrom((uint8_t)AK09918_I2C_ADDR, (uint8_t)1);
+  if (_wire->available()) {
+    return _wire->read();
+  }
+  return 0;
 }
